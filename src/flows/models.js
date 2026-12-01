@@ -14,10 +14,11 @@
 // Restoring a hidden model: run sync --only <id>, or delete its id from
 // hiddenModels in model-config.json (or the whole key), then run sync --all.
 import { parseOptions, onlyIds, restrictOptions } from "../args.js";
-import { backupFile, readModelsConfig, writeJson } from "../json-file.js";
+import { readModelsConfig } from "../json-file.js";
 import { errorMessage, notify, requireUI } from "../output.js";
 import { modelsJsonPath } from "../paths.js";
 import { maskKey } from "../infer.js";
+import { mutateJson } from "../safe-write.js";
 import { addToHiddenModels } from "../user-config.js";
 
 function pickProvider(ctx, ids) {
@@ -48,25 +49,22 @@ function applyRemoval(models, remove) {
 }
 
 async function commit(ctx, pid, remove) {
-	// Re-read: the file may have changed while the dialogs were open.
-	let fresh;
+	// Re-read inside the lock: the file may have changed while the dialogs were open.
+	let written;
 	try {
-		fresh = readModelsConfig();
-	} catch (err) {
-		return notify(ctx, errorMessage(err), "error");
-	}
-	const provider = fresh.providers?.[pid];
-	if (!provider) return notify(ctx, `${pid} 已不存在，什么都没写。`, "error");
-
-	provider.models = applyRemoval(Array.isArray(provider.models) ? provider.models : [], remove);
-
-	const bakErr = backupFile(modelsJsonPath());
-	if (bakErr) notify(ctx, `${bakErr}，models.json 将在没有备份的情况下写入。`, "warning");
-	try {
-		writeJson(modelsJsonPath(), fresh);
+		written = mutateJson(ctx, modelsJsonPath(), readModelsConfig, "models.json", (fresh) => {
+			const provider = fresh.providers?.[pid];
+			if (!provider) {
+				notify(ctx, `${pid} 已不存在，什么都没写。`, "error");
+				return undefined;
+			}
+			provider.models = applyRemoval(Array.isArray(provider.models) ? provider.models : [], remove);
+			return fresh;
+		});
 	} catch (err) {
 		return notify(ctx, `写入 models.json 失败：${errorMessage(err)}`, "error");
 	}
+	if (!written) return;
 	const hiddenResult = addToHiddenModels(ctx, [{ pid, ids: remove }]);
 	if (hiddenResult.ok === false) {
 		// models.json is already updated; the hidden list is a preference, not a

@@ -18,10 +18,11 @@
 // first, because it names models that are about to be deleted.
 import { USAGE_TEXT, onlyIds, parseOptions, restrictOptions, wantsWrite } from "../args.js";
 import { ZERO_COST } from "../const.js";
-import { backupFile, readModelsConfig, writeJson } from "../json-file.js";
+import { readModelsConfig } from "../json-file.js";
 import { loadOfficialData } from "../official.js";
 import { canPrompt, errorMessage, notify } from "../output.js";
 import { modelsJsonPath } from "../paths.js";
+import { mutateJson } from "../safe-write.js";
 import { fetchModelMeta, probeKey, uniqueById } from "../probe.js";
 import { SOURCE_LABEL, resolveModelMeta } from "../resolve.js";
 import { noProbeProviders } from "../user-config.js";
@@ -231,52 +232,55 @@ function pendingChanges(plan, prune) {
 
 // The only place sync touches disk.
 export async function applySync(ctx, plan, { prune = true } = {}) {
-	const config = readModelsConfig();
-	config.providers ??= {};
 	const touched = [];
-
-	for (const row of pendingChanges(plan, prune)) {
-		const provider = config.providers[row.pid];
-		// Re-read: the provider may have been removed while the probes ran.
-		if (!provider) continue;
-		const removeSet = new Set(prune ? row.removed : []);
-		// Align by model id, not by index: the provider's list may have been edited
-		// while the plan's confirm dialogs were open, and index alignment would then
-		// write repaired metadata onto the wrong model.
-		const planned = new Map(
-			(Array.isArray(row.provider.models) ? row.provider.models : [])
-				.map((model, index) => [model?.id, row.newModels?.[index] ?? model]),
-		);
-		// A provider with no model list at all has nothing to keep or repair.
-		const existing = Array.isArray(provider.models) ? provider.models : [];
-		const kept = existing
-			.filter((model) => !removeSet.has(model?.id))
-			.map((model) => (model?.id && planned.get(model.id)) || model);
-		// cost first and last, as in add: pi-ai's calculateCost dereferences it.
-		provider.models = [...kept, ...row.added.map(({ def }) => ({ cost: { ...ZERO_COST }, ...def }))];
-		touched.push(row.pid);
-	}
-
-	if (!touched.length) {
-		// "Already in sync" would be a lie when an endpoint could not be read.
-		const unreadable = plan.rows.filter((row) => !row.skipped && row.unreachable);
-		notify(
-			ctx,
-			unreadable.length
-				? `什么都没改：${unreadable.map((r) => r.pid).join("、")} 无法读取。`
-				: "没什么可做的：已经同步。",
-		);
-		return [];
-	}
-
-	const bakErr = backupFile(modelsJsonPath());
-	if (bakErr) notify(ctx, `${bakErr}，models.json 将在没有备份的情况下写入。`, "warning");
+	let written;
 	try {
-		writeJson(modelsJsonPath(), config);
+		// The mutation runs against a document re-read under the lock, so a provider
+		// edited or removed while the probes ran is handled from current state.
+		written = mutateJson(ctx, modelsJsonPath(), readModelsConfig, "models.json", (config) => {
+			touched.length = 0;
+			config.providers ??= {};
+
+			for (const row of pendingChanges(plan, prune)) {
+				const provider = config.providers[row.pid];
+				// Re-read: the provider may have been removed while the probes ran.
+				if (!provider) continue;
+				const removeSet = new Set(prune ? row.removed : []);
+				// Align by model id, not by index: the provider's list may have been edited
+				// while the plan's confirm dialogs were open, and index alignment would then
+				// write repaired metadata onto the wrong model.
+				const planned = new Map(
+					(Array.isArray(row.provider.models) ? row.provider.models : [])
+						.map((model, index) => [model?.id, row.newModels?.[index] ?? model]),
+				);
+				// A provider with no model list at all has nothing to keep or repair.
+				const existing = Array.isArray(provider.models) ? provider.models : [];
+				const kept = existing
+					.filter((model) => !removeSet.has(model?.id))
+					.map((model) => (model?.id && planned.get(model.id)) || model);
+				// cost first and last, as in add: pi-ai's calculateCost dereferences it.
+				provider.models = [...kept, ...row.added.map(({ def }) => ({ cost: { ...ZERO_COST }, ...def }))];
+				touched.push(row.pid);
+			}
+
+			if (!touched.length) {
+				// "Already in sync" would be a lie when an endpoint could not be read.
+				const unreadable = plan.rows.filter((row) => !row.skipped && row.unreachable);
+				notify(
+					ctx,
+					unreadable.length
+						? `什么都没改：${unreadable.map((r) => r.pid).join("、")} 无法读取。`
+						: "没什么可做的：已经同步。",
+				);
+				return undefined;
+			}
+			return config;
+		});
 	} catch (err) {
 		notify(ctx, `写入 models.json 失败：${errorMessage(err)}`, "error");
 		return [];
 	}
+	if (!written) return [];
 
 	const summary = pendingChanges(plan, prune)
 		.filter((row) => touched.includes(row.pid))

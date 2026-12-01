@@ -116,24 +116,24 @@ test("writeJson overwrites the old file rather than merging", (t) => {
 test("backupFile copies beside the original and does nothing when missing", (t) => {
 	const dir = withAgentDir(t);
 	const target = path.join(dir, "models.json");
-	assert.equal(backupFile(target), undefined, "a missing file is a no-op success");
+	assert.deepEqual(backupFile(target), {}, "a missing file is a no-op success");
 	assert.deepEqual(fs.readdirSync(dir), [], "a missing file must not create a backup");
 
 	fs.writeFileSync(target, '{"providers":{}}');
-	assert.equal(backupFile(target), undefined, "a successful backup returns undefined");
+	assert.deepEqual(backupFile(target), {}, "a successful backup reports nothing");
 	const backups = fs.readdirSync(dir).filter((f) => f.startsWith("models.json.bak-"));
 	assert.equal(backups.length, 1);
 	assert.equal(fs.readFileSync(path.join(dir, backups[0]), "utf8"), '{"providers":{}}');
 });
 
-test("backupFile returns a failure message when the copy fails", (t) => {
+test("backupFile reports a copy failure instead of staying silent", (t) => {
 	const dir = withAgentDir(t);
 	// copyFileSync cannot copy a directory: a portable failure even as root.
 	const target = path.join(dir, "not-a-file");
 	fs.mkdirSync(target);
 	const failed = backupFile(target);
-	assert.equal(typeof failed, "string");
-	assert.match(failed, /备份失败/);
+	assert.equal(typeof failed.error, "string");
+	assert.match(failed.error, /备份失败/);
 	assert.deepEqual(
 		fs.readdirSync(dir).filter((f) => f.includes(".bak-")),
 		[],
@@ -141,38 +141,127 @@ test("backupFile returns a failure message when the copy fails", (t) => {
 	);
 });
 
-test("backupFile keeps only the newest five timestamped backups", (t) => {
+test("backupFile keeps only the newest five backups it created", (t) => {
 	const dir = withAgentDir(t);
 	const target = path.join(dir, "models.json");
 	fs.writeFileSync(target, "current");
 	for (const stamp of [
-		"20260101000000",
-		"20260102000000",
-		"20260103000000",
-		"20260104000000",
-		"20260105000000",
-		"20260106000000",
-		"20260107000000",
+		"20260101000000000",
+		"20260102000000000",
+		"20260103000000000",
+		"20260104000000000",
+		"20260105000000000",
+		"20260106000000000",
+		"20260107000000000",
 	]) {
 		fs.writeFileSync(path.join(dir, `models.json.bak-${stamp}`), stamp);
 	}
-	// Not ours: no timestamp suffix, so it must survive pruning.
+	// Not ours: no 17-digit stamp suffix, so it must survive pruning.
 	fs.writeFileSync(path.join(dir, "models.json.bak"), "hand-made");
 
-	assert.equal(backupFile(target), undefined);
+	assert.deepEqual(backupFile(target), {});
 	const left = fs.readdirSync(dir).filter((f) => f.startsWith("models.json.bak-")).sort();
 	// The four surviving fakes plus the fresh copy (its stamp is dynamic).
 	assert.equal(left.length, 5);
 	assert.deepEqual(left.slice(0, 4), [
-		"models.json.bak-20260104000000",
-		"models.json.bak-20260105000000",
-		"models.json.bak-20260106000000",
-		"models.json.bak-20260107000000",
+		"models.json.bak-20260104000000000",
+		"models.json.bak-20260105000000000",
+		"models.json.bak-20260106000000000",
+		"models.json.bak-20260107000000000",
 	]);
 	assert.match(left[4], /^models\.json\.bak-\d{17}$/);
 	// The live copy plus the untouched hand-made backup.
 	assert.equal(fs.readFileSync(path.join(dir, left[4]), "utf8"), "current");
 	assert.equal(fs.readFileSync(path.join(dir, "models.json.bak"), "utf8"), "hand-made");
+});
+
+test("backupFile trims the 14-digit pile left by pre-rotation installs", (t) => {
+	const dir = withAgentDir(t);
+	const target = path.join(dir, "models.json");
+	fs.writeFileSync(target, "current");
+	// Older versions wrote second-precision stamps and never pruned them.
+	for (const stamp of ["20250101000000", "20250102000000", "20250103000000", "20250104000000", "20250105000000"]) {
+		fs.writeFileSync(path.join(dir, `models.json.bak-${stamp}`), stamp);
+	}
+	assert.deepEqual(backupFile(target), {});
+	const left = fs.readdirSync(dir).filter((f) => f.startsWith("models.json.bak-")).sort();
+	assert.equal(left.length, 5);
+	assert.equal(left.includes("models.json.bak-20250101000000"), false, "the oldest legacy backup goes first");
+});
+
+test("backupFile never deletes a user file that merely starts with the backup prefix", (t) => {
+	const dir = withAgentDir(t);
+	const target = path.join(dir, "models.json");
+	fs.writeFileSync(target, "current");
+	for (const stamp of [
+		"20260101000000000",
+		"20260102000000000",
+		"20260103000000000",
+		"20260104000000000",
+		"20260105000000000",
+	]) {
+		fs.writeFileSync(path.join(dir, `models.json.bak-${stamp}`), stamp);
+	}
+	// Hand-made snapshots whose suffix sorts BEFORE the current timestamp: the old
+	// `startsWith` filter treated these as stale backups and deleted them.
+	const userFiles = ["models.json.bak-1st-version", "models.json.bak-2024-12-25-old", "models.json.bak-before-scope-fix"];
+	for (const name of userFiles) fs.writeFileSync(path.join(dir, name), "user");
+
+	assert.deepEqual(backupFile(target), {});
+	for (const name of userFiles) {
+		assert.equal(fs.readFileSync(path.join(dir, name), "utf8"), "user", `${name} must survive pruning`);
+	}
+	assert.equal(fs.readdirSync(dir).filter((f) => /^models\.json\.bak-\d{17}$/.test(f)).length, 5);
+});
+
+test("backupFile warns when a clock rollback makes the fresh backup the oldest", (t) => {
+	const dir = withAgentDir(t);
+	const target = path.join(dir, "models.json");
+	fs.writeFileSync(target, "REAL CURRENT CONFIG");
+	// Backups written while the clock was ahead (NTP step, WSL/VM resume). The new
+	// backup's stamp sorts below all of them.
+	for (const stamp of [
+		"20990101000000000",
+		"20990102000000000",
+		"20990103000000000",
+		"20990104000000000",
+		"20990105000000000",
+	]) {
+		fs.writeFileSync(path.join(dir, `models.json.bak-${stamp}`), "stale");
+	}
+
+	const result = backupFile(target);
+	assert.match(result.warning ?? "", /时钟/);
+	const left = fs.readdirSync(dir).filter((f) => /^models\.json\.bak-\d{17}$/.test(f));
+	assert.equal(left.length, 5, "the count stays bounded");
+	// The fresh copy is what a caller must be able to point at after a warning.
+	assert.equal(left.filter((f) => !f.includes("2099")).length, 1);
+	assert.equal(fs.readFileSync(path.join(dir, left.find((f) => !f.includes("2099"))), "utf8"), "REAL CURRENT CONFIG");
+});
+
+test("writeJson sweeps temp files left by a killed write, but not a live one", (t) => {
+	const dir = withAgentDir(t);
+	const target = path.join(dir, "models.json");
+	fs.writeFileSync(target, "{}");
+	const stale = path.join(dir, ".models.json.9999.1700000000000.tmp");
+	// A pid that is not ours: a name in the same millisecond must not collide with
+	// the temp file writeJson itself creates for this call.
+	const live = path.join(dir, `.models.json.9998.${Date.now()}.tmp`);
+	fs.writeFileSync(stale, "half-written");
+	fs.writeFileSync(live, "in flight");
+	const old = new Date(Date.now() - 60 * 60 * 1000);
+	fs.utimesSync(stale, old, old);
+	// Some network/9p mounts (WSL's /mnt/d among them) drop or round mtimes, and
+	// the sweep decides by mtime alone. Without this guard the test would fail for
+	// a filesystem reason that has nothing to do with the code under test.
+	if (Date.now() - fs.statSync(stale).mtimeMs < 60 * 60 * 1000) {
+		t.skip("filesystem did not keep the backdated mtime");
+		return;
+	}
+
+	writeJson(target, { a: 1 });
+	assert.equal(fs.existsSync(stale), false, "an abandoned temp file must be collected");
+	assert.equal(fs.existsSync(live), true, "a write in flight must not be touched");
 });
 
 test("writeJson preserves the original file's permissions", (t) => {

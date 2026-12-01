@@ -6,13 +6,14 @@
 // separate on purpose: the first pass computes a plan without touching
 // `p.models`, the second applies it. Mutable state updated during pass one would
 // make the "nothing to report" decision read its own repairs.
-import { backupFile, readModelsConfig, writeJson } from "../json-file.js";
+import { readModelsConfig } from "../json-file.js";
 import { parseOptions, restrictOptions } from "../args.js";
 import { loadOfficialData } from "../official.js";
-import { errorMessage, notify, canPrompt } from "../output.js";
+import { canPrompt, errorMessage, notify } from "../output.js";
 import { modelsJsonPath } from "../paths.js";
 import { fetchModelMeta, probeKey } from "../probe.js";
 import { diffModel, repairedDef, resolveModelMeta } from "../resolve.js";
+import { mutateJson, warnFileMode } from "../safe-write.js";
 import { isRuntimeProvider, noProbeProviders, runtimeProviders } from "../user-config.js";
 
 const NONE = "没有静态模型列表（由刷新或其他扩展生成）";
@@ -119,6 +120,9 @@ export async function checkFlow(ctx, { auto = false, argv, fetchImpl = fetch } =
 		if (!auto) notify(ctx, errorMessage(err), "error");
 		return;
 	}
+	// Part of the audit: a credential-readable file is a finding even when every
+	// model definition is perfect.
+	warnFileMode(ctx, modelsJsonPath(), config, "models.json");
 	const providers = config.providers ?? {};
 	if (!Object.keys(providers).length) {
 		if (!auto) notify(ctx, "models.json 里还没有任何供应商");
@@ -220,42 +224,37 @@ export async function checkFlow(ctx, { auto = false, argv, fetchImpl = fetch } =
 		return;
 	}
 
-	// Re-read after the confirms: the file may have changed while dialogs were
-	// open, and writing the startup snapshot would discard those edits. Repairs
-	// are applied by model id, so models added in the meantime survive untouched.
-	let fresh;
-	try {
-		fresh = readModelsConfig();
-	} catch (err) {
-		notify(ctx, errorMessage(err), "error");
-		return;
-	}
+	// Re-read inside the lock: the file may have changed while dialogs were open,
+	// and writing the startup snapshot would discard those edits. Repairs are
+	// applied by model id, so models added in the meantime survive untouched.
 	const applied = [];
-	for (const plan of repairPlans) {
-		const provider = fresh.providers?.[plan.pid];
-		if (!provider) {
-			notify(ctx, `${plan.pid} 已不存在，跳过修复。`, "warning");
-			continue;
-		}
-		const fixedById = new Map((plan.newModels ?? []).filter((m) => m?.id).map((m) => [m.id, m]));
-		provider.models = (Array.isArray(provider.models) ? provider.models : []).map(
-			(model) => (model?.id && fixedById.get(model.id)) || model,
-		);
-		applied.push(plan.pid);
-	}
-	if (!applied.length) {
-		notify(ctx, "要修复的供应商都已不存在，什么都没写入。");
-		return;
-	}
-
-	const bakErr = backupFile(modelsJsonPath());
-	if (bakErr) notify(ctx, `${bakErr}，models.json 将在没有备份的情况下写入。`, "warning");
+	let written;
 	try {
-		writeJson(modelsJsonPath(), fresh);
+		written = mutateJson(ctx, modelsJsonPath(), readModelsConfig, "models.json", (fresh) => {
+			applied.length = 0;
+			for (const plan of repairPlans) {
+				const provider = fresh.providers?.[plan.pid];
+				if (!provider) {
+					notify(ctx, `${plan.pid} 已不存在，跳过修复。`, "warning");
+					continue;
+				}
+				const fixedById = new Map((plan.newModels ?? []).filter((m) => m?.id).map((m) => [m.id, m]));
+				provider.models = (Array.isArray(provider.models) ? provider.models : []).map(
+					(model) => (model?.id && fixedById.get(model.id)) || model,
+				);
+				applied.push(plan.pid);
+			}
+			if (!applied.length) {
+				notify(ctx, "要修复的供应商都已不存在，什么都没写入。");
+				return undefined;
+			}
+			return fresh;
+		});
 	} catch (err) {
 		notify(ctx, `写入 models.json 失败：${errorMessage(err)}`, "error");
 		return;
 	}
+	if (!written) return;
 	notify(ctx, `已写入 models.json（保留备份），修复了 ${applied.join("、")}。`);
 	try {
 		await ctx.modelRegistry.refresh({ providers: applied });

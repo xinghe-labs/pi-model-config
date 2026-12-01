@@ -15,9 +15,10 @@
 // models.json are offered — picking a model pi cannot resolve would just move
 // the broken state into the settings file.
 import { PI_LEVELS } from "../const.js";
-import { backupFile, readModelsConfig, readSettings, writeJson } from "../json-file.js";
-import { errorMessage, notify, canPrompt, requireUI } from "../output.js";
+import { readModelsConfig, readSettings } from "../json-file.js";
+import { canPrompt, errorMessage, notify, requireUI } from "../output.js";
 import { settingsPath } from "../paths.js";
+import { mutateJson } from "../safe-write.js";
 import { parseOptions, restrictOptions } from "../args.js";
 
 const CANCELLED = "已取消";
@@ -106,15 +107,24 @@ export function planDefault({ ref, level, settings }) {
 
 // The only place this flow touches disk.
 export async function applyDefault(ctx, plan) {
-	const bakErr = backupFile(settingsPath());
-	if (bakErr) notify(ctx, `${bakErr}，settings.json 将在没有备份的情况下写入。`, "warning");
+	// The plan carries the document to write, but re-reading under the lock is what
+	// keeps a concurrent settings.json edit from being replaced by this snapshot.
+	const changes = plan.changes;
+	let written;
 	try {
-		writeJson(settingsPath(), plan.next);
+		written = mutateJson(ctx, settingsPath(), readSettings, "settings.json", (current) => {
+			const next = { ...current };
+			for (const key of Object.keys(plan.next)) {
+				if (JSON.stringify(plan.next[key]) !== JSON.stringify(current?.[key])) next[key] = plan.next[key];
+			}
+			return next;
+		});
 	} catch (err) {
 		notify(ctx, `写入 settings.json 失败：${errorMessage(err)}`, "error");
 		return false;
 	}
-	notify(ctx, `已写入 settings.json（保留备份）：\n${plan.changes.map((c) => `  ${c}`).join("\n")}\n新会话生效（当前会话继续用已选的模型）。`);
+	if (!written) return false;
+	notify(ctx, `已写入 settings.json（保留备份）：\n${changes.map((c) => `  ${c}`).join("\n")}\n新会话生效（当前会话继续用已选的模型）。`);
 	return true;
 }
 

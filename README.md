@@ -348,9 +348,29 @@ or `PI_MODEL_CONFIG_NO_PROBE="a,b"`. Ids match case-insensitively. Effects:
   then written atomically (temp file + rename), so an interrupted write cannot
   truncate it and a rewrite cannot widen a restrictive mode such as 0600.
   Timestamped backups are kept for all three files this package writes
-  (models.json / settings.json / model-config.json), 5 newest each; if a backup
-  itself fails, a warning is shown and the write proceeds anyway. Every write
-  rewrites the whole file, so hand-written `//` comments are not preserved.
+  (models.json / settings.json / model-config.json), 5 newest each. Only files
+  this module created — `<name>.bak-<timestamp>` — are ever pruned, so a hand-made
+  `models.json.bak-1st-version` survives no matter how it sorts. If a backup
+  itself fails, a warning is shown and the write proceeds anyway; if the clock
+  stepped backwards, the fresh backup lands oldest on disk, so it is kept and a
+  warning is shown instead of reporting a backup that was silently deleted. A
+  `.models.json.<pid>.<ms>.<n>.tmp` left by a killed write is collected on the next
+  write once it is over 10 minutes old (the trailing counter keeps two writes in
+  the same millisecond from picking the same temp name). Every write rewrites the
+  whole file, so hand-written `//` comments are not preserved.
+- **Concurrent sessions.** Every read-modify-write runs under `<file>.lock`
+  (created with `O_EXCL`, so there is no check-then-create window), and the file
+  is re-read *inside* the lock: two pi sessions adding different providers at the
+  same time both survive instead of the second replacing the first. Contention is
+  retried for 5 seconds and then given up on — the write still happens, and the
+  user is told it ran unlocked, because refusing to save an edit is worse than
+  the race it prevents. A lock left by a killed process is cleared (dead pid, or
+  older than 30 seconds), so one crash cannot wedge every later write.
+- **File mode.** `models.json` holds apiKeys but is created with the default
+  umask, so it can end up `0644` — readable by every user on the machine, backups
+  included. `check` and every write report that with the exact `chmod 600`
+  command. It is never changed automatically: silently re-permissioning a file
+  someone may have shared on purpose is not this extension's call.
 - `settings.json` — only `enabledModels`, and only when it is non-empty: adding a
   provider appends `<id>/*` automatically; removing one asks first.
 

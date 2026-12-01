@@ -16,9 +16,10 @@
 // A broken config file degrades to "no options" and reports the error through
 // the `error` field rather than throwing: this file is optional, so it must not
 // be able to disable the command.
-import { backupFile, readFileIfExists, writeJson } from "./json-file.js";
+import { backupFile, readFileIfExists, withFileLock, writeJson } from "./json-file.js";
 import { userConfigPath } from "./paths.js";
-import { errorMessage, notify } from "./output.js";
+import { errorMessage, notify, warnBackup } from "./output.js";
+import { warnLock } from "./safe-write.js";
 
 export function readUserConfig() {
 	const raw = readFileIfExists(userConfigPath());
@@ -98,30 +99,35 @@ export function isNoProbe(id, set = noProbeProviders()) {
 // downstream consequence (e.g. sync may re-add hidden models) do so themselves.
 export function updateUserConfig(ctx, mutator, what) {
 	const path = userConfigPath();
-	let parsed;
-	try {
-		const raw = readFileIfExists(path);
-		parsed = raw === undefined ? {} : JSON.parse(raw);
-	} catch (err) {
-		notify(ctx, `model-config.json 无法读取或解析（${errorMessage(err)}），${what}未写入。请先修复该文件。`, "error");
-		return { ok: false };
-	}
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		notify(ctx, `model-config.json 不是 JSON 对象，${what}未写入。请先修复该文件。`, "error");
-		return { ok: false };
-	}
-	const next = mutator(parsed);
-	if (next === undefined) return { ok: true };
-	if (JSON.stringify(next) === JSON.stringify(parsed)) return { ok: true };
-	const bakErr = backupFile(path);
-	if (bakErr) notify(ctx, `${bakErr}，model-config.json 将在没有备份的情况下写入。`, "warning");
-	try {
-		writeJson(path, next);
-		return { ok: true };
-	} catch (err) {
-		notify(ctx, `${what}写入失败：${errorMessage(err)}`, "warning");
-		return { ok: false };
-	}
+	// Under the lock: this file holds runtimeProviders and hiddenModels, and two
+	// sessions editing different keys at once would otherwise lose one of them.
+	const { locked, value } = withFileLock(path, () => {
+		let parsed;
+		try {
+			const raw = readFileIfExists(path);
+			parsed = raw === undefined ? {} : JSON.parse(raw);
+		} catch (err) {
+			notify(ctx, `model-config.json 无法读取或解析（${errorMessage(err)}），${what}未写入。请先修复该文件。`, "error");
+			return { ok: false };
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			notify(ctx, `model-config.json 不是 JSON 对象，${what}未写入。请先修复该文件。`, "error");
+			return { ok: false };
+		}
+		const next = mutator(parsed);
+		if (next === undefined) return { ok: true };
+		if (JSON.stringify(next) === JSON.stringify(parsed)) return { ok: true };
+		warnBackup(ctx, backupFile(path), "model-config.json");
+		try {
+			writeJson(path, next);
+			return { ok: true };
+		} catch (err) {
+			notify(ctx, `${what}写入失败：${errorMessage(err)}`, "warning");
+			return { ok: false };
+		}
+	});
+	warnLock(ctx, locked, "model-config.json");
+	return value;
 }
 
 // Remove a deleted provider's ignore list. A provider that no longer exists can

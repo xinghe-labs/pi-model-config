@@ -28,3 +28,16 @@ export function requireUI(ctx, what) {
 export function errorMessage(err) {
 	return err instanceof Error ? err.message : String(err);
 }
+
+// Every write path takes a backup first. json-file reports the two ways that can
+// disappoint, and they deserve different words: a failed copy means the write
+// goes ahead with no safety net at all, while a clock-skewed snapshot means the
+// net exists but holds an older state. Collapsing them into one sentence would
+// misreport one of the two, so the phrasing lives here next to notify.
+export function warnBackup(ctx, result, fileLabel) {
+	if (result?.error) {
+		notify(ctx, `${result.error}，${fileLabel} 将在没有备份的情况下写入。`, "warning");
+		return;
+	}
+	if (result?.warning) notify(ctx, result.warning, "warning");
+}

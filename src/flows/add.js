@@ -11,9 +11,10 @@
 import { API_TYPES, API_VALUES, ZERO_COST } from "../const.js";
 import { USAGE_TEXT, onlyIds, parseOptions, restrictOptions, wantsAll, wantsWrite } from "../args.js";
 import { inferApi, maskKey, suggestProviderId } from "../infer.js";
-import { backupFile, readModelsConfig, writeJson } from "../json-file.js";
+import { readModelsConfig } from "../json-file.js";
 import { loadOfficialData } from "../official.js";
 import { errorMessage, notify } from "../output.js";
+import { mutateJson } from "../safe-write.js";
 import { authStoreKey } from "../auth-store.js";
 import { modelsJsonPath } from "../paths.js";
 import { fetchModelMeta } from "../probe.js";
@@ -198,16 +199,14 @@ export function renderAddPlan(plan) {
 
 // The only place an add touches disk.
 export async function applyAdd(ctx, plan) {
-	// Re-read: the plan was made before a probe that may have taken a while, and
-	// another writer may have been here since.
-	const config = readModelsConfig();
-	config.providers ??= {};
-	config.providers[plan.pid] = buildProvider(plan);
-
-	const bakErr = backupFile(modelsJsonPath());
-	if (bakErr) notify(ctx, `${bakErr}，models.json 将在没有备份的情况下写入。`, "warning");
+	// Re-read inside the lock: the plan was made before a probe that may have
+	// taken a while, and another session may have written since.
 	try {
-		writeJson(modelsJsonPath(), config);
+		mutateJson(ctx, modelsJsonPath(), readModelsConfig, "models.json", (config) => {
+			config.providers ??= {};
+			config.providers[plan.pid] = buildProvider(plan);
+			return config;
+		});
 	} catch (err) {
 		return notify(ctx, `写入 models.json 失败：${errorMessage(err)}`, "error");
 	}

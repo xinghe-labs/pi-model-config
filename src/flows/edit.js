@@ -18,10 +18,11 @@
 import { API_TYPES, API_VALUES } from "../const.js";
 import { parseOptions, restrictOptions } from "../args.js";
 import { inferApi, maskKey } from "../infer.js";
-import { backupFile, readModelsConfig, writeJson } from "../json-file.js";
-import { errorMessage, notify, canPrompt, requireUI } from "../output.js";
+import { readModelsConfig } from "../json-file.js";
+import { canPrompt, errorMessage, notify, requireUI } from "../output.js";
 import { modelsJsonPath } from "../paths.js";
 import { probeHeaders, probeUrl } from "../probe.js";
+import { mutateJson } from "../safe-write.js";
 import { applyScopeUpdate, removeScopeUpdate } from "../scope.js";
 import { renameProviderHiddenModels } from "../user-config.js";
 import { normalizeBaseUrl, validateProviderId } from "./add.js";
@@ -192,37 +193,36 @@ export function renderEditPlan(plan) {
 
 // The only place an edit touches disk.
 export async function applyEdit(ctx, plan) {
-	// Re-read: dialogs / probes may have taken a while, another writer may have
-	// been here since.
-	const fresh = readModelsConfig();
-	const provider = fresh.providers?.[plan.pid];
-	if (!provider) {
-		notify(ctx, `${plan.pid} 已不存在，什么都没改。`, "error");
-		return undefined;
-	}
-
-	const bakErr = backupFile(modelsJsonPath());
-	if (bakErr) notify(ctx, `${bakErr}，models.json 将在没有备份的情况下写入。`, "warning");
-
+	// Re-read inside the lock: dialogs / probes may have taken a while, and another
+	// session may have written since.
 	const renamedTo = plan.updates.pid;
-	const next = { ...provider };
-	for (const [key, value] of Object.entries(plan.updates)) {
-		if (key === "pid") continue;
-		next[key] = value;
-	}
-	if (renamedTo) {
-		delete fresh.providers[plan.pid];
-		fresh.providers[renamedTo] = next;
-	} else {
-		fresh.providers[plan.pid] = next;
-	}
-
+	let written;
 	try {
-		writeJson(modelsJsonPath(), fresh);
+		written = mutateJson(ctx, modelsJsonPath(), readModelsConfig, "models.json", (fresh) => {
+			const provider = fresh.providers?.[plan.pid];
+			if (!provider) {
+				notify(ctx, `${plan.pid} 已不存在，什么都没改。`, "error");
+				return undefined;
+			}
+
+			const next = { ...provider };
+			for (const [key, value] of Object.entries(plan.updates)) {
+				if (key === "pid") continue;
+				next[key] = value;
+			}
+			if (renamedTo) {
+				delete fresh.providers[plan.pid];
+				fresh.providers[renamedTo] = next;
+			} else {
+				fresh.providers[plan.pid] = next;
+			}
+			return fresh;
+		});
 	} catch (err) {
 		notify(ctx, `写入 models.json 失败：${errorMessage(err)}`, "error");
 		return undefined;
 	}
+	if (!written) return undefined;
 
 	const changed = Object.keys(plan.updates)
 		.filter((k) => k !== "pid")
